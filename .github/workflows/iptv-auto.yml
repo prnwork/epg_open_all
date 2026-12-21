@@ -1,0 +1,170 @@
+name: Daily Curated IPTV & EPG Build
+
+on:
+  schedule:
+    - cron: '0 0 * * *' # ಪ್ರತಿದಿನ ಬೆಳಗ್ಗೆ 5:30 IST
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Build curated M3U and channels.xml from iptv-org API
+        run: |
+          mkdir -p public
+          python3 - << 'PYEOF'
+          import json, re, urllib.request
+          from xml.sax.saxutils import escape, quoteattr
+
+          API = "https://iptv-org.github.io/api"
+          BLOCK_CATS = {"shop", "religious", "xxx"}
+          BLOCK_RE = re.compile(
+              r"(shop|naaptol|homeshop|teleshop|qvc|hsn|religi|devotion|bhakti|"
+              r"aastha|sanskar|sadhna|satsang|divya|ishwar|shraddha|spiritual|"
+              r"god\s?tv|gospel|church|ewtn|tbn|peace\s?tv|quran|islam|christian|"
+              r"catholic|jesus|bible|arihant|jinvani|xxx|adult|nsfw)",
+              re.IGNORECASE,
+          )
+
+          HAYSTACK_NEWS = [
+              "al jazeera english", "dw english", "france 24 english", "euronews",
+              "nhk world", "cna", "sky news", "abc news live", "cbs news",
+              "nbc news now", "bloomberg", "reuters", "wion", "trt world", "arirang",
+              "bbc news"
+          ]
+          EXTRA_PICKS = {
+              "Documentary & Science": ["dw documentary", "nasa", "wildearth", "arte", "smithsonian", "curiosity"],
+              "Sports & Tech": ["red bull tv", "fifa+", "twit", "dd sports"],
+              "Music": ["9xm", "9x jalwa", "b4u music", "mastiii", "vevo"],
+          }
+
+          def fetch_json(name):
+              req = urllib.request.Request(f"{API}/{name}", headers={"User-Agent": "Mozilla/5.0"})
+              return json.loads(urllib.request.urlopen(req, timeout=60).read().decode("utf-8"))
+
+          channels = {c["id"]: c for c in fetch_json("channels.json") if not c.get("closed") and not c.get("is_nsfw")}
+          feeds = fetch_json("feeds.json")
+          logos_raw = fetch_json("logos.json")
+          streams = fetch_json("streams.json")
+          guides = fetch_json("guides.json")
+
+          kan_channels = {f["channel"] for f in feeds if "kan" in (f.get("languages") or [])}
+          logos = {}
+          for l in logos_raw:
+              cid = l.get("channel")
+              if cid and l.get("url") and (cid not in logos or l.get("in_use")):
+                  logos[cid] = l["url"]
+
+          selected = {}
+          for s in streams:
+              cid = s.get("channel")
+              url = s.get("url")
+              labels = s.get("labels") or []
+              if not cid or not url or cid not in channels or "Geo-blocked" in labels:
+                  continue
+              c = channels[cid]
+              cats = set(c.get("categories") or [])
+              name = c.get("name") or s.get("title") or cid
+              if cats & BLOCK_CATS or BLOCK_RE.search(name):
+                  continue
+
+              low = name.lower()
+              group = None
+              if cid in kan_channels:
+                  group = "Kannada"
+              elif c.get("country") == "IN":
+                  if "news" in cats or "news" in low:
+                      group = "India News"
+                  elif "music" in cats or "music" in low:
+                      group = "Music"
+                  elif "sports" in cats or "sport" in low:
+                      group = "Sports & Tech"
+                  elif cats & {"documentary", "education", "science"}:
+                      group = "Documentary & Science"
+                  elif "movies" in cats or "movie" in low:
+                      group = "India Movies & Entertainment"
+                  else:
+                      group = "India General"
+              elif any(k in low for k in HAYSTACK_NEWS):
+                  group = "Global News (Haystack)"
+              else:
+                  for grp, keys in EXTRA_PICKS.items():
+                      if any(k in low for k in keys):
+                          group = grp
+                          break
+
+              if not group:
+                  continue
+              is_247 = "Not 24/7" not in labels
+              if cid not in selected or (is_247 and not selected[cid]["is_247"]):
+                  selected[cid] = {"name": name, "group": group, "stream": s, "is_247": is_247}
+
+          m3u = ["#EXTM3U"]
+          for cid, info in sorted(selected.items(), key=lambda x: (x[1]["group"], x[1]["name"].lower())):
+              s = info["stream"]
+              logo = logos.get(cid, "")
+              safe_name = info["name"].replace(",", " ")
+              m3u.append(f'#EXTINF:-1 tvg-id="{cid}" tvg-logo="{logo}" group-title="{info["group"]}",{safe_name}')
+              if s.get("referrer"):
+                  m3u.append(f'#EXTVLCOPT:http-referrer={s["referrer"]}')
+              if s.get("user_agent"):
+                  m3u.append(f'#EXTVLCOPT:http-user-agent={s["user_agent"]}')
+              m3u.append(s["url"])
+
+          with open("public/playlist.m3u", "w", encoding="utf-8") as f:
+              f.write("\n".join(m3u) + "\n")
+
+          guide_map = {}
+          for g in guides:
+              cid = g.get("channel")
+              if cid in selected and g.get("site") and g.get("site_id"):
+                  lang = g.get("lang") or "en"
+                  if cid not in guide_map or lang in ("en", "kn"):
+                      guide_map[cid] = g
+
+          xml_lines = ['<?xml version="1.0" encoding="UTF-8"?>', "<channels>"]
+          for cid, g in sorted(guide_map.items()):
+              xml_lines.append(
+                  f'  <channel site={quoteattr(str(g["site"]))} '
+                  f'lang={quoteattr(str(g.get("lang") or "en"))} '
+                  f'xmltv_id={quoteattr(cid)} '
+                  f'site_id={quoteattr(str(g["site_id"]))}>'
+                  f'{escape(str(g.get("site_name") or selected[cid]["name"]))}</channel>'
+              )
+          xml_lines.append("</channels>")
+
+          with open("channels.xml", "w", encoding="utf-8") as f:
+              f.write("\n".join(xml_lines) + "\n")
+
+          print(f"Built M3U: {len(selected)} channels, EPG targets: {len(guide_map)}")
+          PYEOF
+
+      - name: Grab EPG via iptv-org/epg
+        run: |
+          git clone --depth 1 -b master https://github.com/iptv-org/epg.git
+          cd epg
+          npm ci || npm install
+          npm run grab --- --channels=../channels.xml --output=../public/guide.xml --days=3 --maxConnections=5
+          cd ..
+          gzip -f -9 public/guide.xml
+          date -u +"%Y-%m-%dT%H:%M:%SZ" > public/version.txt
+          ls -lh public/
+
+      - name: Deploy to gh-pages
+        uses: peaceiris/actions-gh-pages@v4
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_dir: ./public
+
+      - name: Wake InstaBox so updater syncs Tuliprox
+        run: |
+          sleep 60
+          curl -fsS --retry 3 --retry-delay 5 https://8901-agrjqkxepjfxdek7afv3xr7jw4.instabox.tech/ > /dev/null || true
